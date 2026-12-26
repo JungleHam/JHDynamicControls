@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Version>0.3.2</Version>
+    <DefaultItemExcludes>$(DefaultItemExcludes);out/**</DefaultItemExcludes>
+    <DefineConstants Condition="'$(RunChecks)'=='true'">$(DefineConstants);CHECKS</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Content Include="assets/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" ExcludeFromSingleFile="true" />
+    <Compile Remove="tests/**/*.cs" Condition="'$(RunChecks)'!='true'" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,13 @@
+out/
+bin/
+obj/
+release/
+*.user
+*.suo
+*.pdb
+*.exe
+*.dll
+*.log
+settings.json
+launcher-config.json
+bindings.ini

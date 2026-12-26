@@ -1,0 +1,57 @@
+PASS  defaults off, no key assigned
+PASS  configured accelerator and valid v1 frame
+PASS  accelerator, lean, trigger and sided Alt conflicts
+PASS  single-sided Alt reservation
+PASS  default modifier reduces
+PASS  full modifier frame and adjustable base
+PASS  unsupported runtime and conflicting Alt fail closed
+PASS  live remap aliases block conflict
+PASS  rebind and preference round trip
+PASS  invalid and missing settings fail closed
+PASS  bounded runtime status
+PASS  live swapped triggers without mutating observed seat
+PASS  manual selector remains display-only
+PASS  neutral initial state
+PASS  unknown signal ignored
+PASS  four-button remap
+PASS  Standard all 16 digital / trigger slots
+PASS  Menus all 16 digital / trigger slots
+PASS  Phone all 16 digital / trigger slots
+PASS  Map all 16 digital / trigger slots
+PASS  Minigame all 16 digital / trigger slots
+PASS  Weapon wheel all 16 digital / trigger slots
+PASS  Quick navigation all 16 digital / trigger slots
+PASS  DualSense glyph destinations
+PASS  observed Standard face buttons and L3
+PASS  aim suppresses dedicated shoulder key
+PASS  Classic all 16 digital / trigger slots
+PASS  driver overrides
+PASS  overlap preserves acceleration
+PASS  left and right stick axis directions
+PASS  vehicle literal keys plus dedicated actions
+PASS  wheel and quick navigation release dedicated actions
+PASS  trigger entry
+PASS  concurrent stick survives trigger exit
+PASS  exit restores last report
+PASS  boat
+PASS  F5 override uses literal pad bindings
+PASS  custom keys, aliases, alternatives, disabled
+PASS  native gate
+PASS  invalid read rejected
+PASS  older session and incomplete line excluded
+PASS  complete appended line
+PASS  log truncation
+225 route pairs built in 2.2558 ms
+PASS  recording accelerator refused
+PASS  modifier can be changed
+PASS  toggle updates both targets before Save
+PASS  focused capture, slider and direction saved
+PASS  main screen controls visible on foot, without a live connection
+PASS  main screen reverses and persists modifier direction
+PASS  main screen disables and revokes command
+PASS  main screen enables a configured valid modifier
+PASS  main controls visible at minimum size in compact list
+PASS  unassigned modifier opens settings rather than turning on
+PASS  manual Driving has no live authority
+PASS  settings roundtrip
+PASS  controller layouts and offscreen renders

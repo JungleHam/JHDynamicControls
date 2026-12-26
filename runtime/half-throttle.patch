@@ -1,0 +1,1334 @@
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index bf8c9d1..12b688a 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -36,6 +36,8 @@ fn main() {
+     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
++        println!("cargo:rustc-link-arg-bins=/EXPORT:JH_HalfThrottle_v1");
++        println!("cargo:rustc-link-arg-bins=/EXPORT:JH_HalfThrottle_v2");
+     }
+     replacements();
+     build_id();
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 8f13241..bad3d49 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -4,6 +4,17 @@
+ //! the user's cache directory (outside the repository).
+ 
+ mod agility;
++
++/// The local companion DLL refreshes a short lease from its pipe worker.
++/// No pointers, callbacks or blocking IO cross this boundary.
++#[unsafe(no_mangle)]
++pub extern "system" fn JH_HalfThrottle_v1(message: u32) -> u32 {
++    larp_hle::modules::gameinput::mnk::half_throttle_v1(message)
++}
++#[unsafe(no_mangle)]
++pub extern "system" fn JH_HalfThrottle_v2(message: u32) -> u32 {
++    larp_hle::modules::gameinput::mnk::half_throttle_v2(message)
++}
+ mod batch_contexts;
+ mod census;
+ mod copyback;
+diff --git a/crates/larp-hle/src/modules/gameinput/half_throttle.rs b/crates/larp-hle/src/modules/gameinput/half_throttle.rs
+new file mode 100644
+index 0000000..721630c
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/half_throttle.rs
+@@ -0,0 +1,686 @@
++//! JH Half Throttle v2. Time is the runtime's monotonic GameInput clock.
++//! Only the named pipe worker issues commands. The input code never waits on it.
++use super::super::{now, shortcut};
++use super::{Bindings, bound_in};
++use std::sync::atomic::{
++    AtomicU64,
++    Ordering::{Acquire, Release},
++};
++
++static REQUEST: AtomicU64 = AtomicU64::new(0);
++static ROUTE: AtomicU64 = AtomicU64::new(0);
++static STATUS: AtomicU64 = AtomicU64::new(0);
++
++const MAGIC: u32 = 0x4841_0000;
++const FULL_MODIFIER: u32 = 0x4842_0000;
++// The validated percentage fits in seven bits. Include direction in the
++// lease and telemetry identity so switching modes invalidates old reports.
++const FULL_BIT: u16 = 0x8000;
++const LEASE_MS: u64 = 750;
++const FRAME_MS: u64 = 160;
++
++fn millis() -> u64 {
++    now() / 1000
++}
++
++fn valid(key: u8, percent: u8) -> bool {
++    matches!(key, 0x08 | 0x09 | 0x0d | 0x14 | 0x20..=0x28 | 0x2d | 0x2e |
++        0x30..=0x39 | 0x41..=0x5a | 0x60..=0x69 | 0xa4 | 0xa5)
++        && (10..=90).contains(&percent)
++}
++
++fn encode(message: u32, time: u64) -> u64 {
++    let data = message as u16;
++    if !valid(data as u8, (data >> 8) as u8) {
++        return 0;
++    }
++    let data = match message & 0xffff_0000 {
++        MAGIC => data,
++        FULL_MODIFIER => data | FULL_BIT,
++        _ => return 0,
++    };
++    (time << 16) | u64::from(data)
++}
++
++/// Command = magic, percentage, VK. Zero, expired and malformed settings
++/// all release the lease. Returned status is recent and for this binding only.
++pub fn half_throttle_v1(message: u32) -> u32 {
++    half_throttle_v2(if message & 0xffff_0000 == MAGIC {
++        message
++    } else {
++        0
++    })
++}
++
++pub fn half_throttle_v2(message: u32) -> u32 {
++    let time = millis();
++    let next = encode(message, time);
++    let old = REQUEST.swap(next, std::sync::atomic::Ordering::AcqRel);
++    let state = STATUS.load(Acquire);
++    if next == 0
++        || (old as u16 != next as u16)
++        || time.saturating_sub(old >> 16) > LEASE_MS
++        || (state >> 16) as u16 != next as u16
++        || (time as u32).wrapping_sub((state >> 32) as u32) > FRAME_MS as u32
++    {
++        STATUS.store(0, Release);
++        return 0;
++    }
++    u32::from(state as u16)
++}
++
++pub(crate) fn publish_drive_route(destination: u8) {
++    ROUTE.store((millis() << 8) | u64::from(destination), Release);
++}
++
++#[derive(Clone, Copy)]
++pub(in crate::modules::gameinput) struct Limit {
++    pub key: u8,
++    pub full_modifier: bool,
++    pub scale: f32,
++    pub destination: u8,
++    pub swapped: bool,
++    raw: u16,
++}
++
++fn permitted(b: &Bindings, key: u8) -> bool {
++    !shortcut(key) && !bound_in(b, key) && (!matches!(key, 0xa4 | 0xa5) || !bound_in(b, 0x12))
++}
++
++fn check(
++    request: u64,
++    proof: u64,
++    time: u64,
++    destination: u8,
++    b: &Bindings,
++    gameplay: impl FnOnce() -> bool,
++) -> Result<Option<Limit>, ()> {
++    let key = request as u8;
++    let percent = ((request as u16 & !FULL_BIT) >> 8) as u8;
++    if !valid(key, percent) || time.saturating_sub(request >> 16) > LEASE_MS {
++        return Ok(None);
++    }
++    if !permitted(b, key) {
++        return Err(());
++    }
++    if !b.enabled
++        || !b.vehicle.keyboard_driving
++        || !matches!(destination, 9 | 12)
++        || proof as u8 != destination
++        || time.saturating_sub(proof >> 8) > FRAME_MS
++        || !gameplay()
++    {
++        return Ok(None);
++    }
++    Ok(Some(Limit {
++        key,
++        full_modifier: request as u16 & FULL_BIT != 0,
++        scale: f32::from(percent) / 100.0,
++        destination,
++        raw: request as u16,
++        swapped: false,
++    }))
++}
++
++pub(super) fn resolve(b: &Bindings, dest: u8, gameplay: impl FnOnce() -> bool) -> Option<Limit> {
++    let request = REQUEST.load(Acquire);
++    if request == 0 {
++        return None;
++    }
++    let time = millis();
++    match check(request, ROUTE.load(Acquire), time, dest, b, gameplay) {
++        Ok(None) => {
++            clear_status();
++            None
++        }
++        Ok(limit) => limit,
++        Err(()) => {
++            STATUS.store((time << 32) | ((request & 0xffff) << 16) | 3, Release);
++            None
++        }
++    }
++}
++
++pub(super) fn clear_status() {
++    if STATUS.load(Acquire) != 0 {
++        STATUS.store(0, Release);
++    }
++}
++pub(super) fn report(limit: Limit, active: bool, merged: super::PadState) {
++    let code =
++        (limit.destination << 4) | (u8::from(limit.swapped) << 2) | if active { 2 } else { 1 };
++    let pressure = if limit.destination == 9 {
++        merged.left_trigger
++    } else {
++        merged.right_trigger
++    };
++    let percent = (pressure.clamp(0.0, 1.0) * 100.0).round() as u64;
++    STATUS.store(
++        (millis() << 32) | (u64::from(limit.raw) << 16) | (percent << 8) | u64::from(code),
++        Release,
++    );
++}
++
++#[cfg(test)]
++mod half_throttle_tests {
++    use super::super::*;
++    use super::*;
++    use crate::{modules::gameinput as gi, vehicle::verified_car};
++
++    fn command(key: u8, percent: u8) -> u32 {
++        MAGIC | u32::from(key) | (u32::from(percent) << 8)
++    }
++    fn lease(b: &Bindings, key: u8, percent: u8, dest: u8) -> Option<Limit> {
++        check(
++            encode(command(key, percent), 100),
++            (100 << 8) | u64::from(dest),
++            101,
++            dest,
++            b,
++            || true,
++        )
++        .unwrap()
++    }
++    fn controls() -> Bindings {
++        parse("Enabled=1\nKeyboardDriving=1\nMoveUp=W\nMoveDown=S\nMoveLeft=A\nRT=Mouse1\nLT=Mouse2\nRightStickMouse=Alt\nHandbrake=Space\n").unwrap()
++    }
++    #[derive(Default)]
++    struct Trial {
++        layout: PadLayout,
++        mouse: Mouse,
++        taps: Taps,
++        seat: Option<Seat>,
++        frame: u64,
++    }
++    impl Trial {
++        fn read(
++            &mut self,
++            b: &Bindings,
++            keys: &[u8],
++            limit: Option<Limit>,
++            physical: PadState,
++        ) -> PadState {
++            self.frame += 1;
++            let typed = eval_pad_at(
++                b,
++                |vk| keys.contains(&vk),
++                &[],
++                self.seat.unwrap_or(Seat::Driver),
++                false,
++                false,
++                UiMode::None,
++                PadState::default(),
++                0,
++                [0.; 2],
++                GameplayControls {
++                    layout: self.layout,
++                    throttle: limit,
++                    ..Default::default()
++                },
++                &mut self.mouse.gas,
++                Instant::now(),
++            );
++            self.mouse.finish_sample(typed, false).merge(
++                physical,
++                &mut self.taps,
++                self.frame * 8000,
++            )
++        }
++        fn rt(&mut self, b: &Bindings, keys: &[u8], limit: Option<Limit>) -> f32 {
++            self.read(b, keys, limit, PadState::default()).right_trigger
++        }
++    }
++
++    #[test]
++    fn gameinput_reading_in_both_orders() {
++        let b = controls();
++        let mut trial = Trial::default();
++        let limit = lease(&b, b'P', 50, 12);
++        assert!(limit.is_some());
++        let hub = gi::Hub::new(Box::new(gi::host::Host::default()));
++        let mut values = vec![];
++        for keys in [
++            b"".as_slice(),
++            b"W",
++            b"WP",
++            b"W",
++            b"",
++            b"P",
++            b"PW",
++            b"P",
++            b"",
++        ] {
++            let pad = trial.read(&b, keys, limit, PadState::default());
++            hub.state().update(
++                &hub.devices,
++                gi::PAD,
++                Some(gi::Value::Pad(pad)),
++                trial.frame * 8000,
++                &mut vec![],
++            );
++            let mut ptr = std::ptr::null();
++            assert_eq!(
++                gi::current_reading(
++                    &hub.object,
++                    gi::GAMEPAD_KIND,
++                    &hub.devices[gi::PAD],
++                    &mut ptr
++                ),
++                gi::S_OK
++            );
++            let mut actual = PadState::default();
++            assert!(gi::gamepad_state(ptr.cast(), &mut actual));
++            gi::reading_release(ptr.cast());
++            values.push(actual.right_trigger);
++        }
++        println!("Synthetic GameInput readings: {values:?}");
++        assert_eq!(values, [0., 1., 0.5, 1., 0., 0., 0.5, 0., 0.]);
++        assert_eq!(trial.rt(&b, b"WP", None), 1.);
++        assert_eq!(trial.rt(&b, b"WP", lease(&b, b'Z', 50, 12)), 1.);
++        let custom = parse("MoveUp=T\nRT=Mouse1, G\nKeyboardDriving=1\nEnabled=1").unwrap();
++        for k in [b"TZ", b"GZ"] {
++            assert_eq!(trial.rt(&custom, k, lease(&custom, b'Z', 30, 12)), 0.3);
++        }
++    }
++    #[test]
++    fn leases_rebinds_conflicts_and_stale_proof() {
++        let b = controls();
++        let msg = command(b'P', 50);
++        let req = encode(msg, 100);
++        for invalid in [
++            0,
++            msg ^ 0x10000,
++            command(b'P', 9),
++            command(b'P', 91),
++            command(1, 50),
++            command(0x10, 50),
++        ] {
++            assert_eq!(encode(invalid, 100), 0);
++        }
++        let proof = (100 << 8) | 12;
++        for key in [b'W', b'S', b' ', 0xa4, 0xa5, b'O', b'0'] {
++            assert!(check(encode(command(key, 50), 100), proof, 101, 12, &b, || true).is_err());
++        }
++        for (request, route, time, dest, play) in [
++            (0, proof, 110, 12, true),
++            (req, proof, 851, 12, true),
++            (req, proof, 261, 12, true),
++            (req, 0, 101, 12, true),
++            (req, proof, 101, 9, true),
++            (req, (100 << 8) | 7, 101, 7, true),
++            (req, proof, 101, 12, false),
++        ] {
++            assert!(
++                check(request, route, time, dest, &b, || play)
++                    .unwrap()
++                    .is_none()
++            );
++        }
++        let mut off = b.clone();
++        off.vehicle.keyboard_driving = false;
++        assert!(lease(&off, b'P', 50, 12).is_none());
++        off = b.clone();
++        off.enabled = false;
++        assert!(lease(&off, b'P', 50, 12).is_none());
++        assert_eq!(half_throttle_v1(msg), 0);
++        publish_drive_route(12);
++        let lim = resolve(&b, 12, || true).unwrap();
++        report(
++            lim,
++            true,
++            PadState {
++                right_trigger: 0.5,
++                ..Default::default()
++            },
++        );
++        assert_eq!(half_throttle_v1(msg), 0x32c2);
++        let reverse = FULL_MODIFIER | (msg & 0xffff);
++        assert_eq!(half_throttle_v2(reverse), 0);
++        assert!(resolve(&b, 12, || true).unwrap().full_modifier);
++        assert_eq!(half_throttle_v1(reverse), 0);
++        assert!(resolve(&b, 12, || true).is_none());
++        assert_eq!(half_throttle_v1(0), 0);
++        assert!(resolve(&b, 12, || true).is_none());
++    }
++    #[test]
++    fn full_modifier_changes_only_keyboard_gas() {
++        let b = controls();
++        for dest in [12, 9] {
++            let mut t = Trial::default();
++            if dest == 9 {
++                t.layout = PadLayout::with_routes(&[(12, 9), (9, 12)]);
++            }
++            let pressure = |pad: PadState| {
++                if dest == 9 {
++                    pad.left_trigger
++                } else {
++                    pad.right_trigger
++                }
++            };
++            for pct in [10, 50, 90] {
++                let command = FULL_MODIFIER | (pct << 8) | u32::from(b'P');
++                let request = encode(command, 100);
++                let proof = (100 << 8) | u64::from(dest);
++                let limit = check(request, proof, 101, dest, &b, || true).unwrap();
++                let reduced = pct as f32 / 100.;
++                let mut values = vec![];
++                for keys in [
++                    b"".as_slice(),
++                    b"W",
++                    b"WP",
++                    b"W",
++                    b"",
++                    b"P",
++                    b"PW",
++                    b"P",
++                    b"",
++                ] {
++                    values.push(pressure(t.read(&b, keys, limit, PadState::default())));
++                }
++                assert_eq!(values, [0., reduced, 1., reduced, 0., 0., 1., 0., 0.]);
++                if pct == 50 {
++                    println!("Full modifier trigger {dest}: {values:?}");
++                }
++                let pad = PadState {
++                    left_trigger: 0.75,
++                    right_trigger: 0.75,
++                    ..Default::default()
++                };
++                assert_eq!(pressure(t.read(&b, b"W", limit, pad)), reduced.max(0.75));
++                for (cmd, play) in [(0, true), (request, false)] {
++                    let off = check(cmd, proof, 101, dest, &b, || play).unwrap();
++                    assert_eq!(pressure(t.read(&b, b"W", off, PadState::default())), 1.);
++                }
++            }
++        }
++        assert_eq!(encode(FULL_MODIFIER | 0xb250, 100), 0);
++    }
++
++    #[test]
++    fn remapped_trigger_taps_mouse_and_physical() {
++        let b = controls();
++        for dest in [12, 9] {
++            let layout = if dest == 12 {
++                PadLayout::default()
++            } else {
++                PadLayout::with_routes(&[(12, 9), (9, 12)])
++            };
++            let mut trial = Trial {
++                layout,
++                ..Default::default()
++            };
++            let gas = |p: PadState| {
++                if dest == 12 {
++                    p.right_trigger
++                } else {
++                    p.left_trigger
++                }
++            };
++            let other = |p: PadState| {
++                if dest == 9 {
++                    p.right_trigger
++                } else {
++                    p.left_trigger
++                }
++            };
++            for pct in [10, 50, 70, 90] {
++                let lim = lease(&b, b'P', pct, dest);
++                for pressure in [0.0, 0.27, 0.85, 1.0] {
++                    let physical = PadState {
++                        left_trigger: pressure,
++                        right_trigger: pressure,
++                        ..Default::default()
++                    };
++                    let pad = trial.read(&b, b"WP", lim, physical);
++                    assert_eq!(gas(pad), pressure.max(f32::from(pct) / 100.));
++                    assert_eq!(other(pad), pressure);
++                }
++                let mut taps = Taps::default();
++                taps.poll(
++                    PadState {
++                        left_trigger: 1.,
++                        right_trigger: 1.,
++                        ..Default::default()
++                    },
++                    true,
++                    0,
++                );
++                let typed = trial.read(&b, b"WP", lim, PadState::default());
++                let merged = trial.mouse.finish_sample(typed, true).merge(
++                    PadState::default(),
++                    &mut taps,
++                    8000,
++                );
++                assert_eq!(gas(merged), f32::from(pct) / 100.);
++                assert_eq!(gas(trial.read(&b, b"P", lim, PadState::default())), 0.);
++                for keys in [b"WPSA \x01\x02".as_slice(), b"WP\x01", b"WP\x02"] {
++                    let mut stock = trial.read(&b, keys, None, PadState::default());
++                    let partial = trial.read(&b, keys, lim, PadState::default());
++                    if dest == 12 {
++                        stock.right_trigger = gas(partial)
++                    } else {
++                        stock.left_trigger = gas(partial)
++                    }
++                    assert_eq!(partial, stock);
++                }
++            }
++        }
++        let mouse = parse("MoveUp=W, Mouse4\nRT=Mouse1\n").unwrap();
++        let mut t = Trial::default();
++        assert_eq!(t.rt(&mouse, b"WP\x05", lease(&mouse, b'P', 50, 12)), 1.);
++    }
++
++    #[test]
++    fn car_only_mid_hold_and_overlays() {
++        let b = controls();
++        let mut trial = Trial::default();
++        let limit = lease(&b, b'P', 50, 12);
++        assert!(verified_car(Seat::Driver, Some(0), true));
++        assert!(!verified_car(Seat::Driver, Some(0), false));
++        for ty in [
++            Some(7),
++            Some(8),
++            Some(2),
++            Some(1),
++            Some(5),
++            Some(6),
++            Some(9),
++            Some(10),
++            Some(11),
++            Some(12),
++            Some(13),
++            Some(99),
++            None,
++        ] {
++            assert_eq!(trial.rt(&b, b"WP", limit), 0.5);
++            let car = verified_car(Seat::Driver, ty, true);
++            assert!(!car);
++            let eligible = check(
++                encode(command(b'P', 50), 100),
++                (100 << 8) | 12,
++                101,
++                12,
++                &b,
++                || car,
++            )
++            .unwrap();
++            assert_eq!(trial.rt(&b, b"WP", eligible), 1.);
++        }
++        for seat in [
++            Seat::Passenger,
++            Seat::AircraftPilot,
++            Seat::DronePilot,
++            Seat::BoatDriver,
++            Seat::None,
++        ] {
++            assert!(!verified_car(seat, Some(0), true));
++            trial.seat = Some(seat);
++            assert_eq!(
++                trial.read(&b, b"WP", limit, PadState::default()),
++                trial.read(&b, b"WP", None, PadState::default())
++            );
++        }
++        assert_eq!(
++            control_seat(Seat::Driver, true, false, StickContext::Minigame),
++            Seat::None
++        );
++        for (ui, cinema, wheel) in [
++            (UiMode::Menu, false, false),
++            (UiMode::Map, false, false),
++            (UiMode::None, true, false),
++            (UiMode::None, false, true),
++        ] {
++            let eval = |throttle| {
++                eval_pad_at(
++                    &b,
++                    |k| b"WP".contains(&k),
++                    &[],
++                    Seat::Driver,
++                    cinema,
++                    wheel,
++                    ui,
++                    PadState::default(),
++                    0,
++                    [0.; 2],
++                    GameplayControls {
++                        throttle,
++                        ..Default::default()
++                    },
++                    &mut GasRamp::default(),
++                    Instant::now(),
++                )
++            };
++            assert_eq!(eval(limit), eval(None));
++        }
++    }
++
++    #[test]
++    fn sided_alt_and_live_profile() {
++        let source = std::env::var_os("JH_TEST_BINDINGS")
++            .map(|file| std::fs::read_to_string(file).unwrap())
++            .unwrap_or_else(|| "MoveUp=W\nRT=Mouse1\nRightStickMouse = Alt\n".to_owned());
++        let both = parse(&source).unwrap();
++        assert!(!permitted(&both, 0xa4));
++        assert!(!permitted(&both, 0xa5));
++        let split =
++            parse(&source.replace("RightStickMouse = Alt", "RightStickMouse = RAlt")).unwrap();
++        let limit = lease(&split, 0xa4, 50, 12);
++        assert!(limit.is_some());
++        assert!(!permitted(&split, 0xa5));
++        let key = |virtual_key| KeyState {
++            virtual_key,
++            scan_code: 0,
++            code_point: 0,
++            dead_key: false,
++        };
++        let mut trial = Trial::default();
++        for (down, expected) in [
++            (vec![0xa4], 0.),
++            (vec![b'W', 0xa4], 0.5),
++            (vec![b'W'], 1.),
++            (vec![], 0.),
++        ] {
++            let keys = down.iter().copied().map(key).collect::<Vec<_>>();
++            assert!(!manual_stick_held(&split, false, |vk| key_held(&keys, vk)));
++            assert_eq!(trial.rt(&split, &down, limit), expected);
++        }
++        assert!(manual_stick_held(&split, false, |vk| key_held(
++            &[key(0xa5)],
++            vk
++        )));
++    }
++
++    #[test]
++    fn focus_loss_clears_partial_with_a_nonzero_ramp() {
++        let mut b = controls();
++        b.vehicle.gas_rise_ms = 100;
++        let mut trial = Trial::default();
++        let buttons = MouseButtons::default();
++        trial.mouse.sync_window(1, &buttons, &mut trial.taps);
++        let limit = lease(&b, b'P', 50, 12);
++        trial.rt(&b, b"WP", limit);
++        assert_eq!(trial.mouse.gas.partial, Some(12));
++        buttons.lose_focus();
++        trial.mouse.sync_window(1, &buttons, &mut trial.taps);
++        assert_eq!(trial.mouse.gas.partial, None);
++        assert_eq!(trial.rt(&b, b"P", limit), 0.);
++    }
++
++    #[test]
++    fn mouse_override_does_not_raise_keyboard_ramp() {
++        let b = parse("MoveUp=W, Mouse4\nRT=Mouse1\nGasRiseMs=200\nGasFallMs=400").unwrap();
++        let mut ramp = GasRamp::default();
++        let start = Instant::now();
++        let mut drive = |ms, keys: &[u8]| {
++            eval_pad_at(
++                &b,
++                |vk| keys.contains(&vk),
++                &[],
++                Seat::Driver,
++                false,
++                false,
++                UiMode::None,
++                PadState::default(),
++                0,
++                [0.; 2],
++                GameplayControls {
++                    throttle: lease(&b, b'P', 50, 12),
++                    ..Default::default()
++                },
++                &mut ramp,
++                start + Duration::from_millis(ms),
++            )
++            .right_trigger
++        };
++        drive(0, b"WP");
++        assert_eq!(drive(100, b"WP"), 0.5);
++        assert_eq!(drive(200, b"WP\x05"), 1.0);
++        assert_eq!(drive(210, b"WP"), 0.5);
++    }
++
++    #[test]
++    fn gas_rise_fall_loss_and_restore() {
++        let mut b = controls();
++        b.vehicle.gas_rise_ms = 400;
++        b.vehicle.gas_fall_ms = 200;
++        let limit = lease(&b, b'P', 50, 12);
++        let start = Instant::now();
++        let mut ramp = GasRamp::default();
++        let mut drive = |ms, keys: &[u8], throttle| {
++            eval_pad_at(
++                &b,
++                |k| keys.contains(&k),
++                &[],
++                Seat::Driver,
++                false,
++                false,
++                UiMode::None,
++                PadState::default(),
++                0,
++                [0.; 2],
++                GameplayControls {
++                    throttle,
++                    ..Default::default()
++                },
++                &mut ramp,
++                start + Duration::from_millis(ms),
++            )
++            .right_trigger
++        };
++        assert_eq!(drive(0, b"WP", limit), 0.);
++        assert_eq!(drive(100, b"WP", limit), 0.25);
++        assert_eq!(drive(200, b"WP", limit), 0.5);
++        assert_eq!(drive(300, b"WP", limit), 0.5);
++        assert_eq!(drive(400, b"WP", None), 1.);
++        assert_eq!(drive(500, b"WP", limit), 0.5);
++        assert_eq!(drive(600, b"W", limit), 0.75);
++        assert_eq!(drive(700, b"WP", limit), 0.5);
++        assert_eq!(drive(750, b"P", limit), 0.25);
++        assert_eq!(drive(800, b"P", limit), 0.);
++        for ms in [900, 1000, 1100, 1200] {
++            drive(ms, b"WP", limit);
++        }
++        assert_eq!(drive(1300, b"P", limit), 0.);
++        assert_eq!(drive(1301, b"P", None), 0.);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/mnk.rs b/crates/larp-hle/src/modules/gameinput/mnk.rs
+index 831fc2c..b01385d 100644
+--- a/crates/larp-hle/src/modules/gameinput/mnk.rs
++++ b/crates/larp-hle/src/modules/gameinput/mnk.rs
+@@ -32,6 +32,11 @@ use crate::native_actions::{PadLayout, StickContext, TriggerContext};
+ use crate::settings::pointer;
+ use crate::vehicle::{AutoCenterMode, Seat};
+ 
++#[path = "half_throttle.rs"]
++mod half;
++pub use half::{half_throttle_v1, half_throttle_v2};
++pub(crate) use half::publish_drive_route;
++
+ /// F10 owns input, including the poll that consumes the closing press.
+ pub(super) static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+ // Native actions poll virtual keys separately from GameInput's filtered list.
+@@ -2281,6 +2286,10 @@ pub(crate) fn set_auto_pad_layout(on: bool) -> Result<PathBuf, String> {
+ pub(crate) fn uses_key(vk: u8) -> bool {
+     let Some(Some(live)) = STORE.get() else { return false };
+     let b = live.bindings.lock().unwrap_or_else(|e| e.into_inner());
++    bound_in(&b, vk)
++}
++
++fn bound_in(b: &Bindings, vk: u8) -> bool {
+     let n = &b.native_actions;
+     b.buttons.iter().any(|&(key, _)| key == vk)
+         || b.axes.iter().any(|keys| keys.contains(&vk))
+@@ -2569,6 +2578,10 @@ impl HeldLayout {
+ /// Attack and release for keyboard gas, scoped to one seat and trigger destination.
+ #[derive(Default)]
+ struct GasRamp {
++    // Stock level runs in parallel to allow an immediate, non-sticky
++    // return to the unmodified ramp, including Driver -> bike transitions.
++    stock: f32,
++    partial: Option<u8>,
+     route: Option<(Seat, u8)>,
+     level: f32,
+     last: Option<Instant>,
+@@ -2590,19 +2603,27 @@ impl GasRamp {
+     /// The trigger to send for a keyboard gas `target` (0 or 1). With `rise_ms == 0` the target
+     /// passes through unchanged, as before.
+     fn step(&mut self, now: Instant, target: f32, rise_ms: u16, fall_ms: u16) -> f32 {
++        self.keyboard_step(now, target, 1.0, rise_ms, fall_ms)
++    }
++
++    fn keyboard_step(&mut self, now: Instant, target: f32, scale: f32, rise_ms: u16, fall_ms: u16) -> f32 {
+         if rise_ms == 0 {
+             self.reset();
+-            return target;
++            return target * scale;
+         }
+         let dt = self.last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1));
+         let target = target.clamp(0.0, 1.0);
+-        if target > self.level {
+-            self.level = (self.level + dt * 1000.0 / f32::from(rise_ms)).min(target);
+-        } else if fall_ms == 0 {
+-            self.level = target;
+-        } else {
+-            self.level = (self.level - dt * 1000.0 / f32::from(fall_ms)).max(target);
+-        }
++        let step = |level: f32, to: f32| {
++            if to > level {
++                (level + dt * 1000.0 / f32::from(rise_ms)).min(to)
++            } else if fall_ms == 0 {
++                to
++            } else {
++                (level - dt * 1000.0 / f32::from(fall_ms)).max(to)
++            }
++        };
++        self.stock = step(self.stock, target);
++        self.level = step(self.level, target * scale);
+         self.level
+     }
+ }
+@@ -2715,6 +2736,10 @@ impl Mouse {
+ 
+     fn finish_sample(&self, pad: PadState, retain_taps: bool) -> Sample {
+         let mut sample = self.triggers.finish(pad, retain_taps);
++        if let Some(destination) = self.gas.partial {
++            sample.gas_trigger = Some(destination);
++            sample.retain_taps = false;
++        }
+         if self.gas.level > 0.0 {
+             sample.gas_trigger = self.gas.route.map(|(_, destination)| destination);
+         }
+@@ -2781,6 +2806,7 @@ const PAD_SOURCES: [u32; 16] = [
+ 
+ #[derive(Clone, Copy, Default)]
+ struct GameplayControls {
++    throttle: Option<half::Limit>,
+     layout: PadLayout,
+     shoulder_bound: bool,
+     blocked_triggers: [bool; 2],
+@@ -2860,6 +2886,11 @@ fn eval_pad_at(
+     let driving_buttons = driving && !radial_wheel;
+     let driving_shortcuts = routes_driving(seat, in_world, radial_wheel, quick_nav_held, cinematic);
+     ramp.select(seat, gameplay_controls.layout.source(12), driving_shortcuts && b.vehicle.gas_rise_ms != 0);
++    ramp.partial = None;
++    let destination = gameplay_controls.layout.source(12);
++    let limit = gameplay_controls.throttle.filter(|limit|
++        driving_shortcuts && seat == Seat::Driver && limit.destination == destination
++        && matches!(destination, 9 | 12));
+     // Keep Horn active in scripted / cinematic vehicle cameras so mission
+     // prompts (e.g., honking to signal a passenger) remain reachable while
+     // Ctrl stays reserved for leaning. Still yield to radial wheel and Quick Nav.
+@@ -3014,7 +3045,8 @@ fn eval_pad_at(
+             // Mouse fire, other actions sharing a trigger and literal UI input stay independent.
+             let mut digital = f32::from(u8::from(gas)).max(move_up);
+             let mut pressure = 0.0;
+-            if ramp.route.is_some() {
++            let reduced = limit.filter(|cap| held(cap.key) != cap.full_modifier);
++            if ramp.route.is_some() || reduced.is_some() {
+                 let mouse = |vk| is_mouse_button(vk) || matches!(vk, WHEEL_UP | WHEEL_DOWN);
+                 let mouse_gas = b.axes[5].iter().copied().any(|vk| mouse(vk) && held(vk))
+                     || b.axes[1].iter().copied().any(|vk| matches!(vk, WHEEL_UP | WHEEL_DOWN) && vehicle_held(vk));
+@@ -3025,9 +3057,21 @@ fn eval_pad_at(
+                 } else {
+                     digital > 0.0
+                 };
+-                pressure = ramp.step(
+-                    now, f32::from(u8::from(keyboard)), b.vehicle.gas_rise_ms, b.vehicle.gas_fall_ms,
+-                );
++                let target = f32::from(u8::from(keyboard));
++                // Never resurrect a released key from the parallel stock ramp.
++                if !keyboard {
++                    ramp.stock = ramp.level;
++                } else if limit.is_none() {
++                    ramp.level = ramp.stock;
++                }
++                let rise = b.vehicle.gas_rise_ms;
++                let fall = b.vehicle.gas_fall_ms;
++                if let Some(limit) = reduced.filter(|_| keyboard) {
++                    pressure = ramp.keyboard_step(now, target, limit.scale, rise, fall);
++                    if !mouse_gas { ramp.partial = Some(destination); }
++                } else {
++                    pressure = ramp.step(now, target, rise, fall);
++                }
+                 digital = f32::from(u8::from(mouse_gas));
+             }
+             let (mapped, mut lt, mut rt) = gameplay_controls.route(
+@@ -3035,9 +3079,9 @@ fn eval_pad_at(
+                 f32::from(u8::from(brake)).max(move_down),
+                 digital,
+             );
+-            match ramp.route {
+-                Some((_, 9)) => lt = lt.max(pressure),
+-                Some((_, 12)) => rt = rt.max(pressure),
++            match ramp.partial.or_else(|| ramp.route.map(|(_, dest)| dest)) {
++                Some(9) => lt = lt.max(pressure),
++                Some(12) => rt = rt.max(pressure),
+                 _ => {}
+             }
+             buttons |= mapped;
+@@ -3109,6 +3153,7 @@ fn control_seat(actual: Seat, keyboard_driving: bool, force_foot: bool, context:
+ 
+ #[derive(Default)]
+ pub(super) struct Sample {
++    pub(super) telemetry: Option<(half::Limit, bool)>,
+     pub pad: PadState,
+     pub retain_taps: bool,
+     pub(super) gas_trigger: Option<u8>,
+@@ -3125,6 +3170,9 @@ impl Sample {
+             Some(12) => merged.right_trigger = merged.right_trigger.max(physical.right_trigger),
+             _ => {}
+         }
++        if let Some((limit, active)) = self.telemetry {
++            half::report(limit, active, merged);
++        }
+         merged
+     }
+ }
+@@ -3132,7 +3180,7 @@ impl Sample {
+ /// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
+ /// the poll has them; `None` while off.
+ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
+-    let b = load_bindings()?;
++    let Some(b) = load_bindings() else { half::clear_status(); return None; };
+     let b = b.as_ref();
+     let mut m = mouse();
+     // SAFETY: plain Win32 queries.
+@@ -3140,6 +3188,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
+     let mut pid = 0;
+     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
+     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
++        half::clear_status();
+         crate::mouselook::set_captured(hwnd, false);
+         capture_changed(&CURSOR_CAPTURED, false);
+         crate::mouselook::set_right_stick_override(false);
+@@ -3216,7 +3265,9 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
+     let rs_mouse = native_eligible && rs_mouse_held;
+     crate::mouselook::set_right_stick_override(rs_mouse);
+     let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
+-    let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
++    let (actual_seat, ordinary_car) = if in_world {
++        crate::vehicle::seat_and_car()
++    } else { (Seat::None, false) };
+     let context = crate::native_actions::right_stick_context(|| actual_seat);
+     let aiming = b.axes[0].iter().copied().any(&held);
+     let camera_locked = in_world && !unlocked && !radial_wheel
+@@ -3320,6 +3371,17 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
+         larp_game::prompts::KeyCapLayout::default()
+     };
+     caps.show();
++    gameplay_controls.throttle = half::resolve(b, gameplay_controls.layout.source(12), || {
++        route_driving && ordinary_car && actual_seat == Seat::Driver && seat == actual_seat
++            && !true_cinematic && !unlocked && !rs_mouse_held && !positional_stick
++            && context == StickContext::Idle && mode == TriggerMode::Off
++            && !larp_gpu::pipeline::holding_input()
++            && !crate::mouselook::camera_locked_for_minigame()
++            && crate::vehicle::gameplay_director_known() && crate::mouselook::pad_gameplay()
++    }).map(|mut limit| {
++        limit.swapped = limit.destination == 9 && gameplay_controls.layout.source(9) == 12;
++        limit
++    });
+     if gameplay && !mode.paired() {
+         gameplay_controls.blocked_triggers = m.triggers.held_over;
+     }
+@@ -3340,7 +3402,9 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
+         now,
+     );
+     walk_stick(&mut pad, b, foot_gameplay, context, rs_mouse_held, walk_held);
+-    Some(m.finish_sample(pad, on_foot && !unlocked))
++    let mut sample = m.finish_sample(pad, on_foot && !unlocked);
++    sample.telemetry = gameplay_controls.throttle.map(|limit| (limit, m.gas.partial.is_some()));
++    Some(sample)
+ }
+ 
+ 
+diff --git a/crates/larp-hle/src/native_actions.rs b/crates/larp-hle/src/native_actions.rs
+index 7b8c6b7..8718732 100644
+--- a/crates/larp-hle/src/native_actions.rs
++++ b/crates/larp-hle/src/native_actions.rs
+@@ -755,7 +755,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
+         let world = crate::vehicle::in_world();
+         let paused = crate::mouselook::menu_or_paused().is_some();
+         let in_world = world && !paused;
+-        let world_seat = if world { crate::vehicle::seat() } else { Seat::None };
++        let (world_seat, car) = if world { crate::vehicle::seat_and_car() } else { (Seat::None, false) };
+         let seat = if in_world { world_seat } else { Seat::None };
+         let on_foot = in_world && seat == Seat::None;
+         let on_foot_in_world = world && world_seat == Seat::None;
+@@ -784,6 +784,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
+             st.observe_layout_table(world, header);
+             let changed = update_control_indices(header, &mut st, layout_seat);
+             let scan = scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
++            mnk::publish_drive_route(if car && seat == Seat::Driver { scan.gas_destination } else { 0 });
+             let (context, matched_ctl) = scan.stick;
+             let previous = trigger_context();
+             let triggers = scan.triggers(on_foot_in_world, paused || mnk::menu_open(), previous);
+@@ -1170,13 +1171,14 @@ unsafe fn read_layout(
+ }
+ 
+ struct MinigameScan {
++    gas_destination: u8,
+     stick: (StickContext, Option<u16>),
+     trigger_pair: bool,
+     drill_marker: bool,
+ }
+ 
+ impl MinigameScan {
+-    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, drill_marker: false };
++    const IDLE: Self = Self { gas_destination: 0, stick: (StickContext::Idle, None), trigger_pair: false, drill_marker: false };
+ 
+     fn triggers(&self, on_foot: bool, overlay_paused: bool, previous: TriggerContext) -> TriggerContext {
+         // The drill marker can disappear during a squeeze. Keep confirmation alive
+@@ -1218,6 +1220,7 @@ unsafe fn scan_minigame_active(
+     let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
+     unsafe {
+         scan_minigame_active_in_map(
++            base,
+             groups,
+             gptr,
+             controls_count,
+@@ -1229,6 +1232,7 @@ unsafe fn scan_minigame_active(
+ }
+ 
+ unsafe fn scan_minigame_active_in_map(
++    base: u64,
+     groups: usize,
+     gptr: u64,
+     controls_count: usize,
+@@ -1249,6 +1253,8 @@ unsafe fn scan_minigame_active_in_map(
+     let mut drill_marker = false;
+     let mut known = None;
+     let mut any_camera_look = false;
++    let mut gas_masks = [0u16; 2];
++    let mut scripted_trigger = false;
+     let mut radio = None;
+     let mut first_active_non_camera: Option<u16> = None;
+     for g in 0..groups {
+@@ -1288,6 +1294,18 @@ unsafe fn scan_minigame_active_in_map(
+                     if trigger_source {
+                         if controls_ptr != 0 && usize::from(ctl) < controls_count {
+                             let hash = unsafe { control_hash(controls_ptr, usize::from(ctl)) };
++                            if matches!(key, LEFT_TRIGGER | RIGHT_TRIGGER) {
++                                let specific = hash == joaat("INPUT_VEH_CAR_ACCELERATE");
++                                if specific || hash == joaat("INPUT_VEH_ACCELERATE") {
++                                    // A bucket can also hold chords. Require the same usable
++                                    // single source as read_layout, including the mapping class.
++                                    let sources = unsafe { active_pad_sources(base, m, true) }.unwrap_or(0);
++                                    if sources & (1 << (key - 0x3000)) != 0 {
++                                        gas_masks[usize::from(specific)] |= sources;
++                                    }
++                                }
++                                scripted_trigger |= matches!(hash, HASH_SCRIPT_LT | HASH_SCRIPT_RT);
++                            }
+                             script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
+                             script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
+                             drill_marker |= DEFAULT_DRILL_SIGNATURE.contains(&hash);
+@@ -1324,7 +1342,14 @@ unsafe fn scan_minigame_active_in_map(
+     } else {
+         (StickContext::Idle, None)
+     };
+-    MinigameScan { stick, trigger_pair: script_lt && script_rt, drill_marker }
++    // Use this update's enabled trigger and camera mappings. An empty scan
++    // also returns Idle, which alone is insufficient evidence of driving.
++    let gas_sources = if gas_masks[1] != 0 { gas_masks[1] } else { gas_masks[0] };
++    let gas_destination = if any_camera_look && stick.0 == StickContext::Idle
++        && !scripted_trigger && !drill_marker && gas_sources.count_ones() == 1 {
++        gas_sources.trailing_zeros() as u8
++    } else { 0 };
++    MinigameScan { stick, trigger_pair: script_lt && script_rt, drill_marker, gas_destination }
+ }
+ 
+ /// Logs each distinct active (`+0x41 == 1`) control hash bound to `RIGHT_X`/`RIGHT_Y`
+@@ -2594,14 +2619,14 @@ mod tests {
+ 
+         // Inactive mapping -> false.
+         assert_eq!(
+-            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
++            unsafe { scan_minigame_active_in_map(0, 1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
+             (StickContext::Idle, None)
+         );
+ 
+         // Activate known minigame mapping (+0x41 = 1) -> detected immediately.
+         mapping.bytes[0x41] = 1;
+         assert_eq!(
+-            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
++            unsafe { scan_minigame_active_in_map(0, 1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
+             (StickContext::Minigame, Some(lockpick_ctl))
+         );
+ 
+@@ -2609,7 +2634,7 @@ mod tests {
+         let camera_ctl: u16 = 0x0007;
+         mapping.bytes[0x18..0x1a].copy_from_slice(&camera_ctl.to_le_bytes());
+         assert_eq!(
+-            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
++            unsafe { scan_minigame_active_in_map(0, 1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
+             (StickContext::Idle, None)
+         );
+ 
+@@ -2617,7 +2642,7 @@ mod tests {
+         let single_stick_ctl: u16 = 0x02bb;
+         mapping.bytes[0x18..0x1a].copy_from_slice(&single_stick_ctl.to_le_bytes());
+         assert_eq!(
+-            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
++            unsafe { scan_minigame_active_in_map(0, 1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
+             (StickContext::Inferred, Some(single_stick_ctl))
+         );
+ 
+@@ -2654,7 +2679,7 @@ mod tests {
+         // Both enabled -> normal camera look (not minigame).
+         assert_eq!(
+             unsafe {
+-                scan_minigame_active_in_map(1, gptr, controls.len(), cptr, &minigame_ctls, &[cam_ctl]).stick
++                scan_minigame_active_in_map(0, 1, gptr, controls.len(), cptr, &minigame_ctls, &[cam_ctl]).stick
+             },
+             (StickContext::Idle, None)
+         );
+@@ -2662,7 +2687,7 @@ mod tests {
+         controls[usize::from(cam_ctl)].bytes[CONTROL_FLAGS_OFFSET as usize] = 0;
+         assert_eq!(
+             unsafe {
+-                scan_minigame_active_in_map(1, gptr, controls.len(), cptr, &minigame_ctls, &[cam_ctl]).stick
++                scan_minigame_active_in_map(0, 1, gptr, controls.len(), cptr, &minigame_ctls, &[cam_ctl]).stick
+             },
+             (StickContext::Inferred, Some(script_rs_ctl))
+         );
+@@ -2670,7 +2695,7 @@ mod tests {
+         controls[usize::from(script_rs_ctl)].bytes[0x128..0x12c]
+             .copy_from_slice(&0x69cf_4b1fu32.to_le_bytes());
+         let scan = |known: &[u16]| unsafe {
+-            scan_minigame_active_in_map(1, gptr, controls.len(), cptr, known, &[cam_ctl]).stick
++            scan_minigame_active_in_map(0, 1, gptr, controls.len(), cptr, known, &[cam_ctl]).stick
+         };
+         assert_eq!(scan(&minigame_ctls), (StickContext::Radio, Some(script_rs_ctl)));
+         assert_eq!(scan(&[script_rs_ctl]), (StickContext::Minigame, Some(script_rs_ctl)));
+@@ -2679,7 +2704,7 @@ mod tests {
+         // minigame still wins, and an enabled camera cancels the fallback.
+         controls[usize::from(cam_ctl)].bytes[CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+         let scan_both = |known: &[u16], camera: &[u16]| unsafe {
+-            scan_minigame_active_in_map(1, gptr, controls.len(), cptr, known, camera).stick
++            scan_minigame_active_in_map(0, 1, gptr, controls.len(), cptr, known, camera).stick
+         };
+         assert_eq!(scan_both(&[], &[7]), (StickContext::Radio, Some(script_rs_ctl)));
+         assert_eq!(scan_both(&[cam_ctl], &[7]), (StickContext::Minigame, Some(cam_ctl)));
+@@ -2738,14 +2763,24 @@ mod tests {
+ 
+     // Each entry is (source, control hash, enabled, mapping active).
+     fn scan_trigger_sources<const N: usize>(sources: [(u32, u32, bool, bool); N], sticks: &[u16]) -> MinigameScan {
++        scan_with_camera(sources, sticks, &[])
++    }
++
++    fn scan_with_camera<const N: usize>(sources: [(u32, u32, bool, bool); N], sticks: &[u16], camera: &[u16]) -> MinigameScan {
+         #[repr(align(8))]
+         struct Aligned<T>(T);
+         assert!(N <= 16);
+         let mut controls = Aligned([[0u8; CONTROL_SIZE]; N]);
+         let mut mappings = Aligned([[0u8; 0x60]; N]);
++        let mut pad = [[0u32; 3]; N];
++        let mut sets = [[0u64; 2]; N];
+         let mut entries = [0u64; N];
+         let mut group = Aligned([0xffu8; 0x790]);
+         for (i, (key, hash, enabled, active)) in sources.into_iter().enumerate() {
++            pad[i] = [key, NO_SOURCE, 0];
++            sets[i] = [0x1_0000_0001, pad[i].as_ptr() as u64];
++            mappings.0[i][..8].copy_from_slice(&CLASS_PLAIN.to_le_bytes());
++            mappings.0[i][0x10..0x18].copy_from_slice(&(sets[i].as_ptr() as u64).to_le_bytes());
+             if enabled {
+                 controls.0[i][CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+             }
+@@ -2761,7 +2796,25 @@ mod tests {
+             group.0[rec + 0x10..rec + 0x18].copy_from_slice(&list.to_le_bytes());
+         }
+         // SAFETY: the group, lists, mappings and controls above stay live during the scan.
+-        unsafe { scan_minigame_active_in_map(1, group.0.as_ptr() as u64, N, controls.0.as_ptr() as u64, sticks, &[]) }
++        unsafe { scan_minigame_active_in_map(0, 1, group.0.as_ptr() as u64, N, controls.0.as_ptr() as u64, sticks, camera) }
++    }
++
++    #[test]
++    fn half_throttle_demands_unambiguous_enabled_gas_and_look() {
++        let camera = (RIGHT_X, 0, true, true);
++        let gas = joaat("INPUT_VEH_ACCELERATE");
++        let rt = (RIGHT_TRIGGER, gas, true, true);
++        let lt = (LEFT_TRIGGER, joaat("INPUT_VEH_CAR_ACCELERATE"), true, true);
++        assert_eq!(scan_with_camera([camera, rt], &[], &[0]).gas_destination, 12);
++        assert_eq!(scan_with_camera([camera, lt], &[], &[0]).gas_destination, 9);
++        assert_eq!(scan_with_camera([camera, lt, rt], &[], &[0]).gas_destination, 9);
++        assert_eq!(scan_with_camera([camera, (LEFT_TRIGGER, gas, true, true), rt], &[], &[0]).gas_destination, 0);
++        assert_eq!(scan_with_camera([camera, rt], &[], &[]).gas_destination, 0);
++        assert_eq!(scan_with_camera([camera, rt, (LEFT_TRIGGER, HASH_SCRIPT_LT, true, true)], &[], &[0]).gas_destination, 0);
++        assert_eq!(scan_with_camera([camera, rt, (RIGHT_Y, 0, true, true)], &[2], &[0]).gas_destination, 0);
++        for source in [(RIGHT_TRIGGER, gas, false, true), (RIGHT_TRIGGER, gas, true, false), (LEFT_X, gas, true, true)] {
++            assert_eq!(scan_with_camera([camera, source], &[], &[0]).gas_destination, 0);
++        }
+     }
+ 
+     #[test]
+diff --git a/crates/larp-hle/src/vehicle.rs b/crates/larp-hle/src/vehicle.rs
+index 4afb729..d1c6e75 100644
+--- a/crates/larp-hle/src/vehicle.rs
++++ b/crates/larp-hle/src/vehicle.rs
+@@ -485,11 +485,17 @@ pub(crate) unsafe fn wanted_stars(base: usize) -> Option<u8> {
+ 
+ /// Where the local player sits (`None` on foot, out of play, or unhooked).
+ pub fn seat() -> Seat {
++    seat_and_car().0
++}
++
++/// Preserve stock seat fallbacks, but do not treat an unknown vehicle as a car.
++pub(crate) fn seat_and_car() -> (Seat, bool) {
+     static LAST: AtomicU8 = AtomicU8::new(0);
+     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
+     let base = BASE.load(Ordering::Acquire);
+     // SAFETY: `BASE` is set only for the image of build 1.0.2.1.
+-    let (seat, veh_type, wheelchair) = unsafe { seat_in(base) }.unwrap_or((Seat::None, None, false));
++    let (seat, veh_type, wheelchair, known) =
++        unsafe { seat_in(base) }.unwrap_or((Seat::None, None, false, false));
+     let code = seat as u8;
+     if LAST.swap(code, Ordering::Relaxed) != code {
+         tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
+@@ -503,7 +509,21 @@ pub fn seat() -> Seat {
+             "vehicle controls: wheelchair detected, keeping on-foot LT/RT aim and shoot"
+         );
+     }
+-    seat
++    (seat, verified_car(seat, veh_type, known && !wheelchair))
++}
++
++pub(crate) fn verified_car(seat: Seat, ty: Option<u32>, tags_ok: bool) -> bool {
++    seat == Seat::Driver && ty == Some(0) && tags_ok
++}
++
++pub(crate) fn gameplay_director_known() -> bool {
++    let base = BASE.load(Ordering::Acquire);
++    if base == 0 { return false; }
++    // SAFETY: same supported build and globals as cinematic_camera_active_in.
++    unsafe {
++        let active = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
++        ptr_ok(active) && active == ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned()
++    }
+ }
+ 
+ /// Which pair of trigger settings counts now ([`trigger_place`]).
+@@ -651,7 +671,7 @@ unsafe fn in_vehicle(base: usize) -> Result<bool, Unknown> {
+ ///
+ /// # Safety
+ /// `base` is 0 or the title's image of build 1.0.2.1.
+-unsafe fn seat_in(base: usize) -> Option<(Seat, Option<u32>, bool)> {
++unsafe fn seat_in(base: usize) -> Option<(Seat, Option<u32>, bool, bool)> {
+     if base == 0 || !in_play(base) {
+         return None;
+     }
+@@ -663,19 +683,21 @@ unsafe fn seat_in(base: usize) -> Option<(Seat, Option<u32>, bool)> {
+         }
+         let handle = ((player + 0x9c) as *const u32).read_unaligned();
+         Some(match vehicle_ped_is_in(base, player, handle) {
+-            None => (Seat::None, None, false),
++            None => (Seat::None, None, false, false),
+             Some(veh) if is_driver_of(base, veh, player) => {
+                 let vt = vehicle_model_type(veh);
+                 // Wheelchairs keep the player in seat 0 while using on-foot
+                 // LT/RT aim & shoot controls (matching `0x144efb330`); report
+                 // `Passenger` so driving remaps stay off and auto-center holds.
+-                if vehicle_has_tag(base, veh, VEH_TAG_WHEELCHAIR) {
+-                    (Seat::Passenger, vt, true)
++                let wheelchair = vehicle_has_tag(base, veh, VEH_TAG_WHEELCHAIR);
++                if wheelchair == Some(true) {
++                    (Seat::Passenger, vt, true, true)
+                 } else {
+-                    (classify_driver_seat(vt, || vehicle_has_tag(base, veh, VEH_TAG_DRONE)), vt, false)
++                    (classify_driver_seat(vt, || vehicle_has_tag(base, veh, VEH_TAG_DRONE).unwrap_or(false)),
++                        vt, false, wheelchair.is_some())
+                 }
+             }
+-            Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
++            Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false, false),
+         })
+     }
+ }
+@@ -922,9 +944,14 @@ fn classify_driver_seat(veh_type: Option<u32>, is_drone: impl FnOnce() -> bool)
+     }
+ }
+ 
++#[cfg(test)]
+ unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
++    unsafe { checked_tag(base, veh_handle, tag_hash) }.unwrap_or(false)
++}
++
++unsafe fn checked_tag(base: usize, veh_handle: u32, tag_hash: u32) -> Option<bool> {
+     if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+-        return false;
++        return None;
+     }
+     let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
+     // SAFETY: build 1.0.2.1 vehicle ECS component `0x0d` (`0x144db6340`) and tag
+@@ -936,49 +963,49 @@ unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
+         let Some((comp, elem_size)) =
+             ecs_slot_with_size(ent_idx, stride, map, pools, VEH_COMP_TAGS)
+         else {
+-            return false;
++            return None;
+         };
+         let mgr = ((base + VEH_TAG_MGR) as *const u64).read_unaligned();
+         if !ptr_ok(mgr) {
+-            return false;
++            return None;
+         }
+         let table = ((mgr + 0x10) as *const u64).read_unaligned();
+         let limit = ((mgr + 0x3c) as *const i32).read_unaligned();
+         if !ptr_ok(table) || limit <= 0 {
+-            return false;
++            return None;
+         }
+         let count = ((table + 0x14) as *const u32).read_unaligned();
+         let hashes = ((table + 0x18) as *const u64).read_unaligned();
+         if count == 0 || count > 8192 || !ptr_ok(hashes) {
+-            return false;
++            return None;
+         }
+         let max_bits = (limit as u32).min(4096);
+         let Some(bit) = (0..count).find(|&i| {
+             ((hashes + u64::from(i) * 4) as *const u32).read_unaligned() == tag_hash
+         }) else {
+-            return false;
++            return None;
+         };
+         if bit >= max_bits {
+-            return false;
++            return None;
+         }
+         let word_off = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
+         if word_off.checked_add(4).is_none_or(|end| end > elem_size) {
+-            return false;
++            return None;
+         }
+         let word = ((comp + word_off) as *const u32).read_unaligned();
+-        (word >> (bit & 31)) & 1 != 0
++        Some((word >> (bit & 31)) & 1 != 0)
+     }
+ }
+ 
+-unsafe fn vehicle_has_tag(base: usize, veh: u64, tag_hash: u32) -> bool {
++unsafe fn vehicle_has_tag(base: usize, veh: u64, tag_hash: u32) -> Option<bool> {
+     let veh = veh & !0x0f;
+     if !ptr_ok(veh) {
+-        return false;
++        return None;
+     }
+     // SAFETY: pointer-checked `CVehicle`; `+0x9c` is its ECS handle.
+     unsafe {
+         let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+-        veh_has_tag(base, veh_handle, tag_hash)
++        checked_tag(base, veh_handle, tag_hash)
+     }
+ }
+ 

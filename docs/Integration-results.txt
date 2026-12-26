@@ -1,0 +1,15 @@
+PASS  ●  Connected.*DualSense (1949 ms)
+PASS  Horn\|LCtrl.*Driving (463 ms)
+PASS  Horn\|Num9 (446 ms)
+PASS  On foot (606 ms)
+PASS  ●  Connected.*On foot (976 ms)
+PASS  Boat jump (682 ms)
+PASS  Disconnected.*Boat jump (208 ms)
+PASS  ●  Connected.*Reference (404 ms)
+PASS  host survives companion closure
+PASS  Connected.*W \+ P.*Active.*R2  50% (1058 ms)
+PASS  P is assigned to LookUp (449 ms)
+PASS  Active.*R2  50% (445 ms)
+PASS  standard direction, rebind and reset
+PASS  Connected.*50%.*W \+ LAlt.*100%.*Car ready.*R2  100% (919 ms)
+PASS  wrong process rejected
