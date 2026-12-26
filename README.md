@@ -6,7 +6,7 @@ Made for people who have spent hours playing with a controller, then switch to k
 
 - DualSense, DualShock 4, Xbox Series and Xbox One layouts; gamepad or list view.
 - Context-aware controls for on-foot play, driving, boats and other selected states. Automatic mode follows reported controller routing; manual selection is available when the game does not report a transition.
-- Resizable, always-on-top, transparent and click-through modes.
+- Resizable, always-on-top, transparent and click-through modes; maximize or restore with the title-bar button, or drag a maximized window to float it again.
 - Optional Half Throttle: choose a key and 10–90% acceleration target, and swap which combination gives full power. Works only in eligible cars with the optional patched VODKA core.
 
 ![Example controller-to-keyboard guide](docs/Preview.png)
@@ -29,19 +29,18 @@ The entire mod and companion are available here: [C# UI and routing](Viewer.cs),
 Compare the ZIP hash with the release's SHA256SUMS file:
 
 ```powershell
-Get-FileHash .\JHDynamicControls-0.3.2-win64.zip -Algorithm SHA256
+Get-FileHash .\JHDynamicControls-0.3.3-win64.zip -Algorithm SHA256
 ```
 
 For a CI-attested release, verify provenance with GitHub CLI:
 
 ```powershell
-gh attestation verify .\JHDynamicControls-0.3.2-win64.zip -R JungleHam/JHDynamicControls
+gh attestation verify .\JHDynamicControls-0.3.3-win64.zip -R JungleHam/JHDynamicControls
 ```
 
-The workflow builds from the tagged source, runs automated headless checks, and generates SHA-256 checksums and provenance for the exact release files. A hash verifies integrity, not safety; a provenance record establishes build origin, not a proof of absence of malware. To inspect or build entirely yourself, clone this repo and follow the development instructions. No game or third-party product photographs are distributed.
+The workflow builds from the reviewed commit, runs automated headless checks, and generates SHA-256 checksums and provenance for the exact release files. A new version on main is tagged only after the build succeeds. A hash verifies integrity, not safety; a provenance record establishes build origin, not a proof of absence of malware. To inspect or build entirely yourself, clone this repo and follow the development instructions. No game or third-party product photographs are distributed.
 
 ## License
 
 GPL-3.0-or-later. The optional runtime patch follows the upstream license. Original controller diagrams are generated from the included PowerShell script; third-party runtime notices are in assets. Not affiliated with the game, VODKA or controller manufacturers.
-
 

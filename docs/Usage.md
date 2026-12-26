@@ -1,4 +1,4 @@
-# JH Dynamic Controls 0.3.2 • Windows x64
+# JH Dynamic Controls 0.3.3 • Windows x64
 
 A desktop reference for stock VODKA 0.9.2. Your keyboard and mouse settings come from the selected INI. The controller selector changes the controller diagram and button names. It does not change the game's input scheme.
 
@@ -24,7 +24,7 @@ For a complete rollback after a core upgrade, use the verified backup as describ
 
 ## Use
 
-- Drag the header or diagram to any display. Resize at an edge or corner. Pin means always on top. The diagram shows the primary key on each control. Hover to inspect the action and all alternatives. Choose List for the full table and Gamepad to return. Compact reduces the window and hides additional actions. The gear menu adjusts opacity, transparency and text size.
+- Drag the header or diagram to any display. Use the maximize/restore button to switch sizes, or drag a maximized window to restore a regular floating size. Resize at an edge or corner. Pin means always on top. The diagram shows the primary key on each control. Hover to inspect the action and all alternatives. Choose List for the full table and Gamepad to return. Compact reduces the window and hides additional actions. The gear menu adjusts opacity, transparency and text size.
 - **Ctrl+Alt+F11** toggles click-through and restores mouse control. If Windows cannot register this shortcut the option is disabled. The companion starts without activation. Clicking a control intentionally interacts with the desktop.
 - Select a controller, primary context, then an optional secondary state. For example choose **Driving → Drive-by**. Acceleration and handbrake stay visible. Select **Automatic → Follow events** to return. In manual mode choose a secondary state explicitly. **Reference** is an on-foot guide while waiting for a report. It does not establish the player's position.
 - **Last seat report** can be stale. The stock runtime logs some pad changes only once. A return to the same layout may produce no event. Use the manual selector whenever the guide differs from play. Standard and Classic refer to the four reported on-foot pad sources. Other assignments may be unreported. F5 in VODKA forces foot input and changes gameplay. Use the display selector for a visual-only override.
@@ -33,6 +33,7 @@ For a complete rollback after a core upgrade, use the verified backup as describ
 - If the window is missing, check the profile and native-mod switch, then System → Logs for “Mod JHDynamicControls loaded”. Verify the path to your key file in Launcher → Folders. Standard and portable profiles are supported. Files must be local fixed-drive .ini files. Custom log locations on manual reconnect, extra mod directories and multiple simultaneous VODKA installations are outside this release's tested setup.
 
 See docs/Compatibility.md for validation and known gaps. docs/Integration.md describes the evidence, security review and optional future runtime change. Source builds include docs/Development.md. Diagram attribution and runtime notices ship in assets.
+
 
 
 

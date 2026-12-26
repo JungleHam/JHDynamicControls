@@ -233,6 +233,12 @@ internal static class Checks {
             Draw("compact",740,425);
             prefs.Compact=false;prefs.Clear=false;prefs.Scale=1.4;
             Draw("large",850,610);
+            w.Width=820;w.Height=550;w.UpdateLayout();
+            w.ToggleWindowSize();w.UpdateLayout();
+            Check(w.WindowState==WindowState.Maximized,"explicit maximize command");
+            w.ToggleWindowSize();w.UpdateLayout();
+            Check(w.WindowState==WindowState.Normal&&w.Width>=660&&w.Height>=405&&w.Width<=1200&&w.Height<=800,
+                  "explicit restore recovers regular floating size");
             w.Close();
             Check(Prefs.Load().Scale==1.4,"settings roundtrip");
             Check(Layout.All().Length>=4,"controller layouts and offscreen renders");

@@ -40,6 +40,10 @@ internal sealed partial class Viewer:Window
     readonly DispatcherTimer save=new(){Interval=TimeSpan.FromMilliseconds(400)};
     IntPtr hwnd;
     bool hotkey;
+    Rect lastFloating=Rect.Empty;
+    Point? pendingDrag;
+    double dragFraction;
+    double dragHeaderOffset;
     string? rendered;
     FrameworkElement? picture;
     string? photo;
@@ -70,7 +74,11 @@ internal sealed partial class Viewer:Window
         LocationChanged+=(_,_)=>QueueSave();
         SizeChanged+=(_,_)=>QueueSave();
         Closing+=(_,_)=>{Save();if(hotkey)Desktop.UnregisterHotKey(hwnd,57);};
-        MouseLeftButtonDown+=(_,e)=>{if(!e.Handled&&e.ButtonState==MouseButtonState.Pressed)DragMove();};
+        StateChanged+=(_,_)=>{pendingDrag=null;Redraw();QueueSave();};
+        MouseLeftButtonDown+=BeginWindowDrag;
+        MouseMove+=ContinueWindowDrag;
+        MouseLeftButtonUp+=(_,_)=>EndWindowDrag();
+        LostMouseCapture+=(_,_)=>pendingDrag=null;
         feed.Changed=()=>Redraw(true);
         Redraw();
     }
@@ -82,10 +90,83 @@ internal sealed partial class Viewer:Window
         if(!hotkey)return;
         p.Pass=!p.Pass;Desktop.Clicks(hwnd,p.Pass);Refresh();
     }
+    bool FillsWorkArea(){
+        if(hwnd==IntPtr.Zero||!Desktop.GetWindowRect(hwnd,out var r)||!Desktop.WorkArea(hwnd,out var w))return false;
+        return r.Right-r.Left>=w.Right-w.Left-16&&r.Bottom-r.Top>=w.Bottom-w.Top-16;
+    }
+    bool IsExpanded()=>WindowState==WindowState.Maximized||FillsWorkArea();
+    Rect WorkArea(){
+        if(hwnd!=IntPtr.Zero&&Desktop.WorkArea(hwnd,out var w)&&PresentationSource.FromVisual(this)?.CompositionTarget is { } target){
+            var a=target.TransformFromDevice.Transform(new Point(w.Left,w.Top));
+            var b=target.TransformFromDevice.Transform(new Point(w.Right,w.Bottom));
+            return new Rect(a,b);
+        }
+        return SystemParameters.WorkArea;
+    }
+    static bool RegularSize(Rect r,Rect work)=>!r.IsEmpty&&r.Width>=660&&r.Height>=405&&
+        r.Width<work.Width-12&&r.Height<work.Height-12;
+    void RememberFloating(){
+        if(WindowState!=WindowState.Normal||FillsWorkArea()||!IsLoaded)return;
+        var r=new Rect(Left,Top,ActualWidth,ActualHeight);
+        // Preserve a genuinely floating size rather than a full-height snapped window.
+        if(RegularSize(r,WorkArea()))lastFloating=r;
+    }
+    void RestoreFloating(Point? physicalCursor=null){
+        var work=WorkArea();
+        Rect target=RegularSize(lastFloating,work)?lastFloating:RegularSize(RestoreBounds,work)?RestoreBounds:
+            new Rect(work.Left+(work.Width-Math.Min(1180,work.Width*.8))/2,
+                work.Top+(work.Height-Math.Min(750,work.Height*.8))/2,
+                Math.Max(MinWidth,Math.Min(1180,work.Width*.8)),Math.Max(MinHeight,Math.Min(750,work.Height*.8)));
+        double width=Math.Max(MinWidth,Math.Min(target.Width,work.Width-16));
+        double height=Math.Max(MinHeight,Math.Min(target.Height,work.Height-16));
+        var position=target.TopLeft;
+        if(physicalCursor is Point screen&&PresentationSource.FromVisual(this)?.CompositionTarget is { } ct){
+            var cursor=ct.TransformFromDevice.Transform(screen);
+            position=new Point(cursor.X-width*dragFraction,cursor.Y-dragHeaderOffset);
+        }else{
+            position.X=Math.Clamp(position.X,work.Left,Math.Max(work.Left,work.Right-width));
+            position.Y=Math.Clamp(position.Y,work.Top,Math.Max(work.Top,work.Bottom-height));
+        }
+        WindowState=WindowState.Normal;
+        Width=width;Height=height;Left=position.X;Top=position.Y;
+        lastFloating=new Rect(Left,Top,width,height);
+        Refresh();
+    }
+    internal void ToggleWindowSize(){
+        if(IsExpanded())RestoreFloating();
+        else{RememberFloating();WindowState=WindowState.Maximized;}
+    }
+    void BeginWindowDrag(object sender,MouseButtonEventArgs e){
+        if(e.Handled||e.ButtonState!=MouseButtonState.Pressed)return;
+        if(e.ClickCount==2){e.Handled=true;ToggleWindowSize();return;}
+        if(!IsExpanded()){
+            RememberFloating();
+            try{DragMove();}catch(InvalidOperationException){}
+            return;
+        }
+        var start=e.GetPosition(this);
+        pendingDrag=start;
+        dragFraction=Math.Clamp(start.X/Math.Max(1,ActualWidth),0,1);
+        dragHeaderOffset=Math.Clamp(start.Y,12,40);
+        CaptureMouse();e.Handled=true;
+    }
+    void ContinueWindowDrag(object sender,MouseEventArgs e){
+        if(pendingDrag is not Point start)return;
+        if(e.LeftButton!=MouseButtonState.Pressed){EndWindowDrag();return;}
+        var now=e.GetPosition(this);
+        if(Math.Abs(now.X-start.X)<SystemParameters.MinimumHorizontalDragDistance&&
+            Math.Abs(now.Y-start.Y)<SystemParameters.MinimumVerticalDragDistance)return;
+        var screen=PointToScreen(now);
+        EndWindowDrag();
+        RestoreFloating(screen);
+        try{DragMove();}catch(InvalidOperationException){}
+    }
+    void EndWindowDrag(){pendingDrag=null;if(IsMouseCaptured)ReleaseMouseCapture();}
     void QueueSave(){if(!IsLoaded)return;save.Stop();save.Start();}
     void Save(){
         if(hwnd==IntPtr.Zero)return;
-        if(WindowState==WindowState.Normal&&Desktop.GetWindowRect(hwnd,out var r)){
+        RememberFloating();
+        if(WindowState==WindowState.Normal&&!FillsWorkArea()&&Desktop.GetWindowRect(hwnd,out var r)){
             p.X=r.Left;p.Y=r.Top;p.Width=ActualWidth;p.Height=ActualHeight;
         }
         p.Save();
@@ -154,6 +235,7 @@ internal sealed partial class Viewer:Window
         row.Children.Add(Link("Pin",_=>{p.Pin=!p.Pin;Refresh();},p.Pin,"Always on top"));
         row.Children.Add(Link("⚙",Options,false,"Window settings and Half Throttle"));
         row.Children.Add(Link("—",_=>WindowState=WindowState.Minimized,false,"Minimize"));
+        row.Children.Add(Link(IsExpanded()?"❐":"□",_=>ToggleWindowSize(),false,IsExpanded()?"Restore floating window":"Maximize window"));
         row.Children.Add(Link("×",_=>Close(),false,"Close companion"));
         var header=new Viewbox{Child=row,Stretch=Stretch.Uniform,MaxHeight=42,Margin=new(0,3,0,10)};
         return header;

@@ -50,6 +50,14 @@ internal static class Desktop
     [StructLayout(LayoutKind.Sequential)] internal struct Box{public int Left,Top,Right,Bottom;}
     [DllImport("user32")]internal static extern bool GetWindowRect(IntPtr h,out Box r);
     [DllImport("user32")]static extern IntPtr MonitorFromRect(ref Box rect,uint flags);
+    [DllImport("user32")]static extern IntPtr MonitorFromWindow(IntPtr hwnd,uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct MonitorInfo {public int Size;public Box Screen,Work;public uint Flags;}
+    [DllImport("user32",CharSet=CharSet.Auto)]static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+    public static bool WorkArea(IntPtr hwnd,out Box work){
+        var monitor=MonitorFromWindow(hwnd,2);
+        var info=new MonitorInfo{Size=Marshal.SizeOf<MonitorInfo>()};
+        bool ok=monitor!=IntPtr.Zero&&GetMonitorInfo(monitor,ref info);work=info.Work;return ok;
+    }
     [DllImport("user32")]static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint flags);
     [DllImport("user32")]static extern int GetWindowLongW(IntPtr h,int index);
     [DllImport("user32")]static extern int SetWindowLongW(IntPtr h,int index,int style);

@@ -1,5 +1,9 @@
 # Compatibility and test report
 
+## 0.3.3 - 26 December 2026
+
+Adds an explicit maximize/restore control, background double-click, and drag-to-restore behavior. The previous floating bounds are preserved when maximizing; a full-size custom window can restore to a useful default. The optional core and native mod protocol are unchanged.
+
 ## 0.3.2 - 26 December 2026
 
 The permanent main toolbar exposes both throttle switches and configured key combinations in every guide mode. The existing 0.3.1 core and native protocol are unchanged. The public project uses original schematic controller images, not locally tested third-party photography. The 56 companion and 15 synthetic host checks were passed on Windows. Real driving with the optional patched core has not been verified.
@@ -76,4 +80,5 @@ The live session used the same native DLL and the earlier list UI. The final key
 - Integration-results.txt reports end-to-end UI checks with the synthetic loader, including process startup and test polling. File length fallback checks run every 500 ms because a Windows watcher test saw no notifications on four open-handle writes and one on close.
 - Earlier connected list build sampled about 239 MiB private memory and 264 MiB working set. The 30-second sample had no measurable additional CPU time and may include shutdown. The test host uses a blocking pipe worker. GPU frame-time impact and long-duration performance were not benchmarked.
 - No raw input logging, scene capture or polling of game memory. The optional publisher proposal and source review are in Integration.md.
+
 

@@ -41,7 +41,7 @@ PASS  invalid read rejected
 PASS  older session and incomplete line excluded
 PASS  complete appended line
 PASS  log truncation
-225 route pairs built in 2.2558 ms
+225 route pairs built in 2.5644 ms
 PASS  recording accelerator refused
 PASS  modifier can be changed
 PASS  toggle updates both targets before Save
@@ -53,5 +53,7 @@ PASS  main screen enables a configured valid modifier
 PASS  main controls visible at minimum size in compact list
 PASS  unassigned modifier opens settings rather than turning on
 PASS  manual Driving has no live authority
+PASS  explicit maximize command
+PASS  explicit restore recovers regular floating size
 PASS  settings roundtrip
 PASS  controller layouts and offscreen renders
